@@ -12,7 +12,7 @@ Instructions for autonomous agents and contributors working in `conchy-vpnx`.
   - Single long-lived branch: `main`.
   - Do feature work on short-lived PR branches and delete them after merge.
   - Never commit or push unless explicitly instructed.
-- **Roadmap workflow**: Project-wide phase and task tracking lives in the meta-repository (`conchy-os/ROADMAP.md` and `conchy-os/roadmap.json`). Do not edit files outside this repository when assigned only to `conchy-vpnx`.
+- **Roadmap workflow**: Project-wide phase and task tracking lives in the meta-repository (`conchy-os/ROADMAP.md` and `conchy-os/roadmap.json`); follow [`../conchy-os/.agents/skills/conchy-dev/SKILL.md`](../conchy-os/.agents/skills/conchy-dev/SKILL.md). Do not edit files outside this repository when assigned only to `conchy-vpnx`.
 - **Mandatory Rust verification** after every code or workspace edit:
   ```sh
   cargo fmt --all -- --check
