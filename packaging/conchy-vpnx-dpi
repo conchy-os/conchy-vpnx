@@ -1,0 +1,190 @@
+#!/bin/bash
+# Manage zapret2 (nfqws2) DPI bypass with an isolated nftables table.
+# Runs as root, usually via pkexec under org.conchy.vpnx.dpi.
+set -euo pipefail
+
+NFT_TABLE="inet conchy_zapret"
+FWMARK="0x40000000"
+PIDFILE="/run/conchy-vpnx-dpi.pid"
+
+die() {
+    echo "conchy-vpnx-dpi: $*" >&2
+    exit 1
+}
+
+find_nfqws2() {
+    local candidate real owner_uid mode
+    for candidate in /usr/bin/nfqws2 /usr/local/bin/nfqws2; do
+        if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+            [ ! -L "$candidate" ] || die "nfqws2 symlink not allowed: $candidate"
+            real=$(realpath -e -- "$candidate" 2>/dev/null) || continue
+            [ "$candidate" = "$real" ] || die "nfqws2 path mismatch: $candidate"
+            [ -f "$real" ] && [ ! -L "$real" ] || die "nfqws2 is not a regular file: $real"
+            case "$real" in
+                /usr/bin/nfqws2|/usr/local/bin/nfqws2) ;;
+                *) die "nfqws2 path not in allowlist: $real" ;;
+            esac
+            owner_uid=$(stat -c '%u' -- "$real")
+            [ "$owner_uid" = "0" ] || die "nfqws2 is not owned by root (uid=$owner_uid): $real"
+            mode=$(stat -c '%a' -- "$real")
+            if (( (8#$mode & 8#022) != 0 )); then
+                die "nfqws2 is group/world writable (mode=$mode): $real"
+            fi
+            printf '%s\n' "$real"
+            return 0
+        fi
+    done
+    die "nfqws2 not found in /usr/bin/nfqws2 or /usr/local/bin/nfqws2"
+}
+
+validate_lua_lib() {
+    local lib="$1"
+    [ ! -L "$lib" ] && [ -f "$lib" ] || die "required zapret2 Lua library missing or invalid: $lib"
+    local real
+    real=$(realpath -e -- "$lib" 2>/dev/null) || die "cannot resolve Lua library: $lib"
+    [ "$lib" = "$real" ] || die "Lua library path mismatch: $lib"
+    local owner_uid mode
+    owner_uid=$(stat -c '%u' -- "$real")
+    [ "$owner_uid" = "0" ] || die "Lua library is not owned by root (uid=$owner_uid): $lib"
+    mode=$(stat -c '%a' -- "$real")
+    if (( (8#$mode & 8#022) != 0 )); then
+        die "Lua library is group/world writable (mode=$mode): $lib"
+    fi
+}
+
+is_nfqws2_pid() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    local exe
+    exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+    case "$exe" in
+        /usr/bin/nfqws2|/usr/local/bin/nfqws2) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+stop_dpi() {
+    if [ -f "$PIDFILE" ]; then
+        local pid
+        pid=$(cat "$PIDFILE" 2>/dev/null || true)
+        if is_nfqws2_pid "$pid"; then
+            kill -TERM "$pid" 2>/dev/null || true
+            local i
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+                is_nfqws2_pid "$pid" || break
+                sleep 0.1
+            done
+            if is_nfqws2_pid "$pid"; then
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+        fi
+        rm -f "$PIDFILE"
+    fi
+    nft delete table $NFT_TABLE 2>/dev/null || true
+}
+
+start_dpi() {
+    [ $# -eq 3 ] || die "usage: conchy-vpnx-dpi start <iface> <qnum> <strategy_args_file>"
+    local iface=$1
+    local qnum=$2
+    local args_file=$3
+
+    [[ "$iface" =~ ^[a-zA-Z0-9._-]+$ ]] || die "invalid interface name: $iface"
+    [[ "$qnum" =~ ^[0-9]+$ ]] && (( qnum >= 0 && qnum <= 65535 )) || die "invalid qnum: $qnum"
+    [ ! -L "$args_file" ] && [ -f "$args_file" ] && [ -r "$args_file" ] || die "strategy args file missing or invalid"
+
+    local expected_uid="${PKEXEC_UID:-0}"
+    [[ "$expected_uid" =~ ^[0-9]+$ ]] || die "invalid caller uid"
+    local file_uid file_mode
+    file_uid=$(stat -c '%u' -- "$args_file")
+    [ "$file_uid" = "$expected_uid" ] || die "strategy args file owner mismatch"
+    file_mode=$(stat -c '%a' -- "$args_file")
+    if (( (8#$file_mode & 8#022) != 0 )); then
+        die "strategy args file is group/world writable"
+    fi
+
+    local nfqws2
+    nfqws2=$(find_nfqws2)
+
+    local lua_lib="/usr/share/zapret2/lua/zapret-lib.lua"
+    local lua_antidpi="/usr/share/zapret2/lua/zapret-antidpi.lua"
+    validate_lua_lib "$lua_lib"
+    validate_lua_lib "$lua_antidpi"
+
+    local -a strategy_args=()
+    local line
+    local lineno=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        # Skip empty lines and comments
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        # Explicitly reject forbidden characters (@, /, \, whitespace, quotes, shell metacharacters)
+        if [[ "$line" =~ [@/\\[:space:]\'\"\;\$\`\|\&] ]]; then
+            die "invalid option in strategy file (line $lineno)"
+        fi
+        # Strict allowlist of zapret2 strategy flags
+        if [[ "$line" == "--new" ]] \
+            || [[ "$line" =~ ^--filter-tcp=[0-9,-]+$ ]] \
+            || [[ "$line" =~ ^--filter-udp=[0-9,-]+$ ]] \
+            || [[ "$line" =~ ^--filter-l7=[a-z0-9,_-]+$ ]] \
+            || [[ "$line" =~ ^--payload=[a-z0-9,_-]+$ ]] \
+            || [[ "$line" =~ ^--lua-desync=[a-zA-Z0-9_:,=.+-]+$ ]]; then
+            strategy_args+=("$line")
+        else
+            die "invalid option in strategy file (line $lineno)"
+        fi
+    done < "$args_file"
+
+    stop_dpi
+
+    nft -f - <<EOF
+table $NFT_TABLE {
+    chain postrouting {
+        type filter hook postrouting priority 101; policy accept;
+        oifname "$iface" meta mark and $FWMARK == 0 tcp dport { 80, 443 } ct original packets 1-12 queue num $qnum bypass
+        oifname "$iface" meta mark and $FWMARK == 0 udp dport 443 ct original packets 1-8 queue num $qnum bypass
+    }
+}
+EOF
+
+    "$nfqws2" \
+        --qnum="$qnum" \
+        --fwmark="$FWMARK" \
+        --lua-init="@$lua_lib" \
+        --lua-init="@$lua_antidpi" \
+        "${strategy_args[@]}" >/dev/null 2>&1 &
+    local pid=$!
+    printf '%s\n' "$pid" > "$PIDFILE"
+    chmod 0644 "$PIDFILE"
+
+    sleep 0.15
+    if ! is_nfqws2_pid "$pid"; then
+        stop_dpi
+        die "nfqws2 exited immediately after start"
+    fi
+}
+
+status_dpi() {
+    if [ -f "$PIDFILE" ]; then
+        local pid
+        pid=$(cat "$PIDFILE" 2>/dev/null || true)
+        if is_nfqws2_pid "$pid" && nft list table $NFT_TABLE >/dev/null 2>&1; then
+            echo "running"
+            exit 0
+        fi
+    fi
+    echo "stopped"
+    exit 1
+}
+
+[ $# -ge 1 ] || die "usage: conchy-vpnx-dpi start <iface> <qnum> <strategy_args_file> | stop | status"
+op=$1
+shift
+
+case "$op" in
+    start)  start_dpi "$@" ;;
+    stop)   stop_dpi ;;
+    status) status_dpi ;;
+    *)      die "unknown command: $op" ;;
+esac

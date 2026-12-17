@@ -1,36 +1,84 @@
-#!/bin/sh
+#!/bin/bash
 # Grant or revoke mihomo's TUN capability. Runs as root, usually via pkexec
 # from `conchy-vpnx tun enable` or conchy-shell.
 #
 # The marker records that the administrator opted in, so package hooks can
 # re-apply the capability after mihomo upgrades (replacing the file drops it).
-set -eu
+set -euo pipefail
 
 MARKER=/etc/conchy-vpnx/tun-enabled
 CAPS=cap_net_admin,cap_net_bind_service+ep
 
-die() { echo "conchy-vpnx-tun: $*" >&2; exit 1; }
+die() {
+    echo "conchy-vpnx-tun: $*" >&2
+    exit 1
+}
 
-[ $# -eq 2 ] || { echo "usage: conchy-vpnx-tun enable|disable|reapply /path/to/mihomo" >&2; exit 2; }
-op=$1 bin=$2
+[ $# -eq 2 ] || {
+    echo "usage: conchy-vpnx-tun enable|disable|reapply /path/to/mihomo" >&2
+    exit 2
+}
 
-case $bin in /*) ;; *) die "need an absolute path: $bin" ;; esac
-# Only ever touch a mihomo binary, never an arbitrary file.
-case ${bin##*/} in mihomo*) ;; *) die "not a mihomo binary: $bin" ;; esac
+op=$1
+bin=$2
 
-case $op in
-enable)
-	[ -f "$bin" ] || die "no such file: $bin"
-	setcap "$CAPS" "$bin"
-	mkdir -p "${MARKER%/*}"
-	: >"$MARKER"
-	;;
-disable)
-	[ -f "$bin" ] && setcap -r "$bin" 2>/dev/null || :
-	rm -f "$MARKER"
-	;;
-reapply)
-	[ -e "$MARKER" ] && [ -f "$bin" ] && setcap "$CAPS" "$bin" || :
-	;;
-*) die "unknown command: $op" ;;
+case "$bin" in
+    /*) ;;
+    *) die "need an absolute path: $bin" ;;
+esac
+
+validate_mihomo_bin() {
+    local target="$1"
+    [ ! -L "$target" ] || die "symlink not allowed: $target"
+    local real
+    real=$(realpath -e -- "$target" 2>/dev/null) || die "cannot resolve path: $target"
+    [ "$target" = "$real" ] || die "path must be canonical: $target"
+
+    # Must be a regular file (not a symlink after canonicalization, FIFO, device, etc.)
+    [ -f "$real" ] && [ ! -L "$real" ] || die "not a regular file: $real"
+
+    # Exact allowlist of permitted canonical mihomo paths
+    case "$real" in
+        /usr/bin/mihomo|/usr/local/bin/mihomo) ;;
+        *) die "binary path not in allowlist: $real" ;;
+    esac
+
+    # Must be owned by root (uid 0)
+    local owner_uid
+    owner_uid=$(stat -c '%u' -- "$real")
+    [ "$owner_uid" = "0" ] || die "binary is not owned by root (uid=$owner_uid): $real"
+
+    # Must not be group-writable or world-writable
+    local mode
+    mode=$(stat -c '%a' -- "$real")
+    if (( (8#$mode & 8#022) != 0 )); then
+        die "binary is group/world writable (mode=$mode): $real"
+    fi
+
+    printf '%s\n' "$real"
+}
+
+case "$op" in
+    enable)
+        real=$(validate_mihomo_bin "$bin")
+        setcap "$CAPS" "$real"
+        mkdir -p "${MARKER%/*}"
+        : >"$MARKER"
+        ;;
+    disable)
+        if [ -e "$bin" ]; then
+            real=$(validate_mihomo_bin "$bin")
+            setcap -r "$real" 2>/dev/null || :
+        fi
+        rm -f "$MARKER"
+        ;;
+    reapply)
+        if [ -e "$MARKER" ] && [ -e "$bin" ]; then
+            real=$(validate_mihomo_bin "$bin")
+            setcap "$CAPS" "$real"
+        fi
+        ;;
+    *)
+        die "unknown command: $op"
+        ;;
 esac

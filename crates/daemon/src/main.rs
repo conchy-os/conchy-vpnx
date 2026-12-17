@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use engine::{Engine, Status};
+use futures_util::StreamExt;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{watch, Mutex};
 use tracing_subscriber::EnvFilter;
 use vpnx_core::paths::Paths;
-use vpnx_core::Mode;
+use vpnx_core::subscription::HwidMode;
+use vpnx_core::{Mode, RoutingMode};
 use zbus::{connection, fdo, interface};
 
 const DELAY_URL: &str = "https://www.gstatic.com/generate_204";
@@ -49,6 +51,16 @@ impl Vpnx {
             .map_err(failed)
     }
 
+    async fn set_routing_mode(&self, mode: &str) -> fdo::Result<()> {
+        let mode: RoutingMode = mode.parse().map_err(failed)?;
+        self.engine
+            .lock()
+            .await
+            .set_routing_mode(mode)
+            .await
+            .map_err(failed)
+    }
+
     async fn set_subscription(&self, url: &str) -> fdo::Result<()> {
         self.engine
             .lock()
@@ -71,16 +83,25 @@ impl Vpnx {
         self.engine
             .lock()
             .await
-            .add_overlay(url)
+            .add_overlay(url, None)
             .await
             .map_err(failed)
     }
 
-    async fn remove_overlay(&self, url: &str) -> fdo::Result<()> {
+    async fn add_overlay_with_token(&self, url: &str, token: &str) -> fdo::Result<()> {
         self.engine
             .lock()
             .await
-            .remove_overlay(url)
+            .add_overlay(url, Some(token))
+            .await
+            .map_err(failed)
+    }
+
+    async fn remove_overlay(&self, url_or_id: &str) -> fdo::Result<()> {
+        self.engine
+            .lock()
+            .await
+            .remove_overlay(url_or_id)
             .await
             .map_err(failed)
     }
@@ -91,6 +112,130 @@ impl Vpnx {
             .await
             .update_overlays()
             .await
+            .map_err(failed)
+    }
+
+    async fn set_community_rules(&self, enabled: bool) -> fdo::Result<()> {
+        self.engine
+            .lock()
+            .await
+            .set_community_rules(enabled)
+            .await
+            .map_err(failed)
+    }
+
+    async fn set_auto_fastest(&self, enabled: bool) -> fdo::Result<()> {
+        self.engine
+            .lock()
+            .await
+            .set_auto_fastest(enabled)
+            .await
+            .map_err(failed)
+    }
+
+    async fn add_profile(
+        &self,
+        name: &str,
+        url: &str,
+        hwid_mode: &str,
+        in_pool: bool,
+        ignore_provider_rules: bool,
+    ) -> fdo::Result<String> {
+        let hwid_mode: HwidMode = if hwid_mode.trim().is_empty() {
+            HwidMode::Auto
+        } else {
+            hwid_mode.parse().map_err(failed)?
+        };
+        self.engine
+            .lock()
+            .await
+            .add_profile(name, url, hwid_mode, in_pool, ignore_provider_rules)
+            .await
+            .map_err(failed)
+    }
+
+    async fn remove_profile(&self, id: &str) -> fdo::Result<()> {
+        self.engine
+            .lock()
+            .await
+            .remove_profile(id)
+            .await
+            .map_err(failed)
+    }
+
+    async fn use_profile(&self, id: &str) -> fdo::Result<()> {
+        self.engine
+            .lock()
+            .await
+            .use_profile(id)
+            .await
+            .map_err(failed)
+    }
+
+    async fn use_pool(&self) -> fdo::Result<()> {
+        self.engine.lock().await.use_pool().await.map_err(failed)
+    }
+
+    async fn update_profile(&self, id: &str) -> fdo::Result<()> {
+        self.engine
+            .lock()
+            .await
+            .update_profile(id)
+            .await
+            .map_err(failed)
+    }
+
+    async fn set_profile_hwid_mode(&self, id: &str, mode: &str) -> fdo::Result<()> {
+        let mode: HwidMode = mode.parse().map_err(failed)?;
+        self.engine
+            .lock()
+            .await
+            .set_profile_hwid_mode(id, mode)
+            .await
+            .map_err(failed)
+    }
+
+    async fn set_profile_in_pool(&self, id: &str, in_pool: bool) -> fdo::Result<()> {
+        self.engine
+            .lock()
+            .await
+            .set_profile_in_pool(id, in_pool)
+            .await
+            .map_err(failed)
+    }
+
+    async fn set_profile_ignore_rules(&self, id: &str, ignore: bool) -> fdo::Result<()> {
+        self.engine
+            .lock()
+            .await
+            .set_profile_ignore_rules(id, ignore)
+            .await
+            .map_err(failed)
+    }
+
+    async fn set_dpi_enabled(&self, enabled: bool) -> fdo::Result<()> {
+        self.engine
+            .lock()
+            .await
+            .set_dpi_enabled(enabled)
+            .await
+            .map_err(failed)
+    }
+
+    async fn autotune_dpi(&self) -> fdo::Result<String> {
+        // Don't hold the engine lock across the slow network probe loop.
+        let paths = self
+            .engine
+            .lock()
+            .await
+            .begin_autotune_dpi()
+            .map_err(failed)?;
+        let result =
+            vpnx_core::dpi::autotune_strategies(&paths, vpnx_core::dpi::DEFAULT_QNUM).await;
+        self.engine
+            .lock()
+            .await
+            .finish_autotune_dpi(result)
             .map_err(failed)
     }
 
@@ -134,6 +279,11 @@ impl Vpnx {
     }
 
     #[zbus(property)]
+    async fn routing_mode(&self) -> String {
+        self.status.borrow().routing_mode.as_str().into()
+    }
+
+    #[zbus(property)]
     async fn last_error(&self) -> String {
         self.status.borrow().error.clone()
     }
@@ -167,10 +317,82 @@ impl Vpnx {
     async fn overlay_path(&self) -> String {
         self.overlay_path.clone()
     }
+
+    #[zbus(property)]
+    async fn profiles(&self) -> String {
+        self.status.borrow().profiles.clone()
+    }
+
+    #[zbus(property)]
+    async fn active_target(&self) -> String {
+        self.status.borrow().active_target.clone()
+    }
+
+    #[zbus(property)]
+    async fn auto_fastest(&self) -> bool {
+        self.status.borrow().auto_fastest
+    }
+
+    #[zbus(property)]
+    async fn community_rules(&self) -> bool {
+        self.status.borrow().community_rules
+    }
+
+    #[zbus(property)]
+    async fn dpi_enabled(&self) -> bool {
+        self.status.borrow().dpi_enabled
+    }
+
+    #[zbus(property)]
+    async fn dpi_state(&self) -> String {
+        self.status.borrow().dpi_state.clone()
+    }
+
+    #[zbus(property)]
+    async fn dpi_strategy(&self) -> String {
+        self.status.borrow().dpi_strategy.clone()
+    }
 }
 
 /// How often to check whether the subscription is due.
 const SUBSCRIPTION_CHECK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Best-effort listener for `org.freedesktop.login1.Manager` `PrepareForSleep`
+/// (elogind / systemd-logind). On resume (`going_to_sleep == false`), triggers a
+/// lightweight health check & reload if the VPN is running.
+fn spawn_sleep_listener(engine: Arc<Mutex<Engine>>) {
+    tokio::spawn(async move {
+        let Ok(sys_bus) = zbus::Connection::system().await else {
+            tracing::debug!("system D-Bus unavailable; PrepareForSleep listener disabled");
+            return;
+        };
+        let Ok(proxy) = zbus::Proxy::new(
+            &sys_bus,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .await
+        else {
+            tracing::debug!(
+                "org.freedesktop.login1 unavailable; PrepareForSleep listener disabled"
+            );
+            return;
+        };
+        let Ok(mut stream) = proxy.receive_signal("PrepareForSleep").await else {
+            tracing::debug!("could not subscribe to PrepareForSleep");
+            return;
+        };
+        tracing::info!("subscribed to org.freedesktop.login1 PrepareForSleep");
+        while let Some(msg) = stream.next().await {
+            if let Ok(going_to_sleep) = msg.body().deserialize::<bool>() {
+                if !going_to_sleep {
+                    engine.lock().await.on_resume().await;
+                }
+            }
+        }
+    });
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -227,6 +449,9 @@ async fn main() -> Result<()> {
             if now.effective != last.effective {
                 let _ = i.effective_mode_changed(ctx).await;
             }
+            if now.routing_mode != last.routing_mode {
+                let _ = i.routing_mode_changed(ctx).await;
+            }
             if now.error != last.error {
                 let _ = i.last_error_changed(ctx).await;
             }
@@ -245,9 +470,32 @@ async fn main() -> Result<()> {
             if now.overlays != last.overlays {
                 let _ = i.overlays_changed(ctx).await;
             }
+            if now.profiles != last.profiles {
+                let _ = i.profiles_changed(ctx).await;
+            }
+            if now.active_target != last.active_target {
+                let _ = i.active_target_changed(ctx).await;
+            }
+            if now.auto_fastest != last.auto_fastest {
+                let _ = i.auto_fastest_changed(ctx).await;
+            }
+            if now.community_rules != last.community_rules {
+                let _ = i.community_rules_changed(ctx).await;
+            }
+            if now.dpi_enabled != last.dpi_enabled {
+                let _ = i.dpi_enabled_changed(ctx).await;
+            }
+            if now.dpi_state != last.dpi_state {
+                let _ = i.dpi_state_changed(ctx).await;
+            }
+            if now.dpi_strategy != last.dpi_strategy {
+                let _ = i.dpi_strategy_changed(ctx).await;
+            }
             last = now;
         }
     });
+
+    spawn_sleep_listener(engine.clone());
 
     if engine.lock().await.autoconnect() {
         let engine = engine.clone();
@@ -277,7 +525,9 @@ async fn main() -> Result<()> {
         _ = term.recv() => {}
     }
     tracing::info!("shutting down");
-    // Never leave a dead proxy in the session environment.
-    let _ = engine.lock().await.down().await;
+    // Never leave a dead proxy in the session environment or dangling nftables rules.
+    let mut eng = engine.lock().await;
+    let _ = eng.down().await;
+    eng.shutdown_dpi().await;
     Ok(())
 }

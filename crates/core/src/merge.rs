@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use regex::Regex;
 use serde_yaml::{Mapping, Value};
 
+use crate::RoutingMode;
+
 /// Rule targets that are always valid without a matching proxy or group.
 pub const BUILTIN_TARGETS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
 
@@ -57,6 +59,14 @@ pub struct Forced {
     /// Let other machines use the proxy. Off unless the user opts in, whatever
     /// the subscription or an overlay says.
     pub allow_lan: bool,
+    /// Mihomo routing mode (`rule`, `global`, `direct`).
+    pub routing_mode: RoutingMode,
+    /// Strip provider `rules` and `rule-providers` before applying overlays.
+    pub ignore_provider_rules: bool,
+    /// Inject `Fastest` (`url-test`) and `Failover` (`fallback`) auto-groups.
+    pub auto_fastest: bool,
+    /// Pool mode: build top-level `Proxy` select group over `Fastest`, `Failover`, and all nodes.
+    pub pool_mode: bool,
 }
 
 /// One overlay and where it came from, for messages.
@@ -171,11 +181,21 @@ pub fn merge(
     forced: &Forced,
 ) -> Result<Merged, MergeError> {
     let mut cfg = into_mapping(subscription, "the subscription")?;
-    let mut rules: Vec<Rule> = take_list_from(&mut cfg, "rules", "the subscription")?
-        .into_iter()
-        .map(|r| (r, 0))
-        .collect();
+    let mut rules: Vec<Rule> = if forced.ignore_provider_rules {
+        cfg.remove("rules");
+        cfg.remove("rule-providers");
+        Vec::new()
+    } else {
+        take_list_from(&mut cfg, "rules", "the subscription")?
+            .into_iter()
+            .map(|r| (r, 0))
+            .collect()
+    };
     let mut warnings = Vec::new();
+
+    if forced.pool_mode || forced.auto_fastest {
+        inject_auto_groups(&mut cfg, forced.pool_mode);
+    }
 
     for (i, layer) in layers.into_iter().enumerate() {
         let name = layer.name;
@@ -188,7 +208,7 @@ pub fn merge(
 
     apply_forced(&mut cfg, forced, &mut warnings);
 
-    let rules = finish_rules(&cfg, rules, &mut warnings);
+    let rules = finish_rules(&cfg, rules, forced.ignore_provider_rules, &mut warnings);
     if !rules.is_empty() {
         cfg.insert("rules".into(), Value::Sequence(rules));
     }
@@ -587,6 +607,119 @@ fn deep_merge(base: &mut Value, overlay: Value) {
     }
 }
 
+const AUTO_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// Inject `Fastest` (`url-test`) and `Failover` (`fallback`) auto-groups.
+/// In pool mode, also create the top-level `Proxy` (`select`) group.
+/// In single-profile mode, prepend `Fastest` and `Failover` to the main `select` group.
+fn inject_auto_groups(cfg: &mut Mapping, pool_mode: bool) {
+    let real_nodes: Vec<Value> = match cfg.get("proxies") {
+        Some(Value::Sequence(proxies)) => proxies
+            .iter()
+            .filter(|p| !matches!(p["type"].as_str(), Some("direct" | "dns" | "reject")))
+            .filter(|p| {
+                p["server"].as_str() != Some("0.0.0.0")
+                    && !matches!(p["port"].as_u64(), Some(0 | 1))
+            })
+            .filter_map(item_name)
+            .map(|n| Value::String(n.to_owned()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if real_nodes.is_empty() {
+        return;
+    }
+
+    if !matches!(cfg.get("proxy-groups"), Some(Value::Sequence(_))) {
+        cfg.insert("proxy-groups".into(), Value::Sequence(Vec::new()));
+    }
+    let Some(Value::Sequence(groups)) = cfg.get_mut("proxy-groups") else {
+        return;
+    };
+
+    let has_group =
+        |groups: &[Value], name: &str| groups.iter().any(|g| item_name(g) == Some(name));
+
+    let mut fastest = Mapping::new();
+    fastest.insert("name".into(), "Fastest".into());
+    fastest.insert("type".into(), "url-test".into());
+    fastest.insert("url".into(), AUTO_TEST_URL.into());
+    fastest.insert("interval".into(), 300u64.into());
+    fastest.insert("tolerance".into(), 50u64.into());
+    fastest.insert("proxies".into(), Value::Sequence(real_nodes.clone()));
+
+    let mut failover = Mapping::new();
+    failover.insert("name".into(), "Failover".into());
+    failover.insert("type".into(), "fallback".into());
+    failover.insert("url".into(), AUTO_TEST_URL.into());
+    failover.insert("interval".into(), 180u64.into());
+    failover.insert("proxies".into(), Value::Sequence(real_nodes.clone()));
+
+    if pool_mode {
+        if !has_group(groups, "Proxy") {
+            let mut proxy_members = Vec::with_capacity(real_nodes.len() + 2);
+            proxy_members.push("Fastest".into());
+            proxy_members.push("Failover".into());
+            proxy_members.extend(real_nodes);
+            let mut proxy_group = Mapping::new();
+            proxy_group.insert("name".into(), "Proxy".into());
+            proxy_group.insert("type".into(), "select".into());
+            proxy_group.insert("proxies".into(), Value::Sequence(proxy_members));
+            groups.insert(0, Value::Mapping(proxy_group));
+        }
+        if !has_group(groups, "Fastest") {
+            groups.push(Value::Mapping(fastest));
+        }
+        if !has_group(groups, "Failover") {
+            groups.push(Value::Mapping(failover));
+        }
+    } else {
+        if !has_group(groups, "Fastest") {
+            groups.push(Value::Mapping(fastest));
+        }
+        if !has_group(groups, "Failover") {
+            groups.push(Value::Mapping(failover));
+        }
+        // Prepend Fastest and Failover to the main select group if not already present.
+        if let Some(main_select) = groups.iter_mut().find(|g| {
+            g.get("type").and_then(Value::as_str) == Some("select")
+                && g.get("hidden").and_then(Value::as_bool) != Some(true)
+        }) {
+            if let Some(list) = group_proxies(main_select) {
+                let has_fastest = list.iter().any(|v| v.as_str() == Some("Fastest"));
+                let has_failover = list.iter().any(|v| v.as_str() == Some("Failover"));
+                let mut prefix = Vec::new();
+                if !has_fastest {
+                    prefix.push(Value::String("Fastest".into()));
+                }
+                if !has_failover {
+                    prefix.push(Value::String("Failover".into()));
+                }
+                if !prefix.is_empty() {
+                    let rest = std::mem::take(list);
+                    list.extend(prefix);
+                    list.extend(rest);
+                }
+            } else if main_select.get("include-all").and_then(Value::as_bool) == Some(true)
+                || main_select
+                    .get("include-all-proxies")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            {
+                if let Value::Mapping(map) = main_select {
+                    map.insert(
+                        "proxies".into(),
+                        Value::Sequence(vec![
+                            Value::String("Fastest".into()),
+                            Value::String("Failover".into()),
+                        ]),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn apply_forced(cfg: &mut Mapping, forced: &Forced, warnings: &mut Vec<MergeWarning>) {
     // A TCP controller would expose the API to every local user and web page.
     for key in [
@@ -607,22 +740,36 @@ fn apply_forced(cfg: &mut Mapping, forced: &Forced, warnings: &mut Vec<MergeWarn
     );
     cfg.insert("mixed-port".into(), u64::from(forced.mixed_port).into());
     cfg.insert("allow-lan".into(), forced.allow_lan.into());
+    cfg.insert("mode".into(), forced.routing_mode.as_str().into());
     if !forced.allow_lan {
         close_to_network(cfg, warnings);
     }
+
+    let profile = section(cfg, "profile");
+    set_default(profile, "store-selected", true.into());
 
     let tun = section(cfg, "tun");
     tun.insert("enable".into(), forced.tun.into());
     if forced.tun {
         set_default(tun, "stack", "mixed".into());
         set_default(tun, "auto-route", true.into());
+        set_default(tun, "strict-route", true.into());
         set_default(tun, "auto-detect-interface", true.into());
-        set_default(tun, "dns-hijack", Value::Sequence(vec!["any:53".into()]));
+        set_default(
+            tun,
+            "dns-hijack",
+            Value::Sequence(vec!["any:53".into(), "tcp://any:53".into()]),
+        );
 
         // TUN without mihomo's DNS leaks queries and breaks domain rules.
         let dns = section(cfg, "dns");
         dns.insert("enable".into(), true.into());
         set_default(dns, "enhanced-mode", "fake-ip".into());
+        set_default(
+            dns,
+            "nameserver",
+            Value::Sequence(vec!["1.1.1.1".into(), "8.8.8.8".into()]),
+        );
     }
 }
 
@@ -719,14 +866,39 @@ fn split_rule(rule: &str) -> Vec<&str> {
 /// Index of the target field, or `None` when the rule has no checkable target.
 fn target_index(kind: &str) -> Option<usize> {
     match kind {
-        "MATCH" => Some(1),
+        "MATCH" | "FINAL" => Some(1),
         "SUB-RULE" => None,
         _ => Some(2),
     }
 }
 
+/// First non-hidden `select` group name, or `"Proxy"` if present.
+fn main_select_group(cfg: &Mapping) -> Option<String> {
+    let Value::Sequence(groups) = cfg.get("proxy-groups")? else {
+        return None;
+    };
+    if let Some(name) = groups.iter().find_map(|g| {
+        let is_select = g.get("type").and_then(Value::as_str) == Some("select");
+        let hidden = g.get("hidden").and_then(Value::as_bool) == Some(true);
+        (is_select && !hidden)
+            .then(|| item_name(g).map(str::to_owned))
+            .flatten()
+    }) {
+        return Some(name);
+    }
+    groups
+        .iter()
+        .find(|g| item_name(g) == Some("Proxy"))
+        .map(|_| "Proxy".to_owned())
+}
+
 /// Check targets, drop malformed rules and keep one `MATCH`, last.
-fn finish_rules(cfg: &Mapping, rules: Vec<Rule>, warnings: &mut Vec<MergeWarning>) -> Vec<Value> {
+fn finish_rules(
+    cfg: &Mapping,
+    rules: Vec<Rule>,
+    synthesize_match: bool,
+    warnings: &mut Vec<MergeWarning>,
+) -> Vec<Value> {
     let mut known: HashSet<&str> = BUILTIN_TARGETS.iter().copied().collect();
     for key in ["proxies", "proxy-groups"] {
         if let Some(Value::Sequence(items)) = cfg.get(key) {
@@ -770,7 +942,7 @@ fn finish_rules(cfg: &Mapping, rules: Vec<Rule>, warnings: &mut Vec<MergeWarning
                 rule = parts.join(",");
             }
         }
-        if kind == "MATCH" {
+        if matches!(kind.as_str(), "MATCH" | "FINAL") {
             matches.push((rule, layer));
         } else {
             out.push(Value::String(rule));
@@ -786,6 +958,10 @@ fn finish_rules(cfg: &Mapping, rules: Vec<Rule>, warnings: &mut Vec<MergeWarning
     {
         let (rule, _) = matches.remove(winner);
         out.push(Value::String(rule));
+    } else if synthesize_match {
+        if let Some(target) = main_select_group(cfg) {
+            out.push(Value::String(format!("MATCH,{target}")));
+        }
     }
     warnings.extend(
         matches
@@ -805,6 +981,10 @@ mod tests {
             mixed_port: 7890,
             tun,
             allow_lan: false,
+            routing_mode: RoutingMode::Rule,
+            ignore_provider_rules: false,
+            auto_fastest: false,
+            pool_mode: false,
         }
     }
 
@@ -1231,5 +1411,162 @@ prepend-rules: ["DOMAIN,local.example,DIRECT"]
         for open in ["0.0.0.0:53", ":53", "192.168.1.5", "[::]:53", "::"] {
             assert!(!is_loopback(open), "{open}");
         }
+    }
+
+    #[test]
+    fn tun_hardening_defaults_and_store_selected() {
+        let out = merge(yaml(SUB), vec![], &forced(true)).unwrap();
+        let c = &out.config;
+        assert_eq!(c["tun"]["strict-route"], true);
+        assert_eq!(c["tun"]["dns-hijack"], yaml("['any:53', 'tcp://any:53']"));
+        assert_eq!(c["dns"]["nameserver"], yaml("['1.1.1.1', '8.8.8.8']"));
+        assert_eq!(c["profile"]["store-selected"], true);
+    }
+
+    #[test]
+    fn final_rule_alias_treated_like_match() {
+        let sub = r#"
+proxies:
+  - {name: a, type: ss}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [a]}
+rules:
+  - DOMAIN,a.com,Proxy
+  - FINAL,Proxy
+"#;
+        let overlay = yaml("append-rules: ['MATCH,DIRECT']");
+        let out = merge(yaml(sub), one(overlay), &forced(false)).unwrap();
+        assert_eq!(rules(&out.config), ["DOMAIN,a.com,Proxy", "MATCH,DIRECT"]);
+        assert_eq!(
+            out.warnings,
+            [MergeWarning::ExtraMatch {
+                rule: "FINAL,Proxy".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn ignore_provider_rules_strips_rules_and_rule_providers() {
+        let sub = format!("{SUB}\nrule-providers: {{ads: {{type: http, url: 'https://x'}}}}");
+        let overlay = yaml("prepend-rules: ['DOMAIN,mine.com,Proxy', 'MATCH,DIRECT']");
+        let f = Forced {
+            ignore_provider_rules: true,
+            ..forced(false)
+        };
+        let out = merge(yaml(&sub), one(overlay), &f).unwrap();
+        assert!(out.config.get("rule-providers").is_none());
+        assert_eq!(
+            rules(&out.config),
+            ["DOMAIN,mine.com,Proxy", "MATCH,DIRECT"]
+        );
+        assert_eq!(names(&out.config, "proxies"), ["a", "b"]);
+    }
+
+    #[test]
+    fn auto_fastest_injects_groups_in_single_profile_mode() {
+        let f = Forced {
+            auto_fastest: true,
+            ..forced(false)
+        };
+        let out = merge(yaml(SUB), vec![], &f).unwrap();
+        assert_eq!(
+            names(&out.config, "proxy-groups"),
+            ["Proxy", "Fastest", "Failover"]
+        );
+        assert_eq!(
+            group_members(&out.config, "Proxy"),
+            ["Fastest", "Failover", "a", "b"]
+        );
+        assert_eq!(group_members(&out.config, "Fastest"), ["a", "b"]);
+        assert_eq!(group_members(&out.config, "Failover"), ["a", "b"]);
+    }
+
+    #[test]
+    fn pool_mode_creates_proxy_fastest_and_failover() {
+        let pool_sub = yaml(
+            r#"
+proxies:
+  - {name: '[P1] NL', type: vless, server: 1.1.1.1, port: 443}
+  - {name: '[P2] DE', type: vless, server: 2.2.2.2, port: 443}
+proxy-groups: []
+rules:
+  - MATCH,Proxy
+"#,
+        );
+        let f = Forced {
+            pool_mode: true,
+            auto_fastest: true,
+            ..forced(false)
+        };
+        let out = merge(pool_sub, vec![], &f).unwrap();
+        assert_eq!(
+            names(&out.config, "proxy-groups"),
+            ["Proxy", "Fastest", "Failover"]
+        );
+        assert_eq!(
+            group_members(&out.config, "Proxy"),
+            ["Fastest", "Failover", "[P1] NL", "[P2] DE"]
+        );
+        assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn ignore_provider_rules_without_match_synthesizes_main_select_fallback() {
+        let sub = r#"
+proxies:
+  - {name: nl-1, type: vless, server: 1.1.1.1, port: 443}
+proxy-groups:
+  - {name: HiddenSelect, type: select, hidden: true, proxies: [nl-1]}
+  - {name: MainVPN, type: select, proxies: [nl-1]}
+rules:
+  - DOMAIN-SUFFIX,provider.example,DIRECT
+  - MATCH,MainVPN
+"#;
+        // conchy-vpnx-rules style overlay: prepends DIRECT rules, no MATCH rule
+        let community_overlay = yaml(
+            r#"
+prepend-rules:
+  - DOMAIN-SUFFIX,ru,DIRECT
+  - GEOIP,RU,DIRECT,no-resolve
+"#,
+        );
+        let f = Forced {
+            ignore_provider_rules: true,
+            ..forced(false)
+        };
+        let out = merge(yaml(sub), one(community_overlay), &f).unwrap();
+        assert_eq!(
+            rules(&out.config),
+            [
+                "DOMAIN-SUFFIX,ru,DIRECT",
+                "GEOIP,RU,DIRECT,no-resolve",
+                "MATCH,MainVPN",
+            ]
+        );
+        assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn auto_fastest_adds_proxies_to_include_all_main_select() {
+        let sub = yaml(
+            r#"
+proxies:
+  - {name: a, type: vless, server: 1.1.1.1, port: 443}
+  - {name: b, type: vless, server: 2.2.2.2, port: 443}
+proxy-groups:
+  - {name: Proxy, type: select, include-all: true}
+rules:
+  - MATCH,Proxy
+"#,
+        );
+        let f = Forced {
+            auto_fastest: true,
+            ..forced(false)
+        };
+        let out = merge(sub, vec![], &f).unwrap();
+        assert_eq!(group_members(&out.config, "Proxy"), ["Fastest", "Failover"]);
+        assert_eq!(out.config["proxy-groups"][0]["include-all"], true);
+        assert_eq!(group_members(&out.config, "Fastest"), ["a", "b"]);
+        assert_eq!(group_members(&out.config, "Failover"), ["a", "b"]);
     }
 }

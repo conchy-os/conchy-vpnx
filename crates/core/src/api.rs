@@ -12,6 +12,8 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
 
+use crate::RoutingMode;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
@@ -36,6 +38,13 @@ impl Api {
         let body = json!({ "path": path.to_string_lossy() });
         self.request(Method::PUT, "/configs?force=true", Some(body))
             .await?;
+        Ok(())
+    }
+
+    /// Change mihomo's routing mode (`rule`, `global`, `direct`) live.
+    pub async fn set_routing_mode(&self, mode: RoutingMode) -> Result<()> {
+        let body = json!({ "mode": mode.as_str() });
+        self.request(Method::PATCH, "/configs", Some(body)).await?;
         Ok(())
     }
 

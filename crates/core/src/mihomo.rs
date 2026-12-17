@@ -114,7 +114,7 @@ pub fn check_socket_path(socket: &Path) -> Result<()> {
 async fn spawn(launch: &Launch) -> Result<Child> {
     check_socket_path(&launch.socket)?;
     if let Some(dir) = launch.socket.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::paths::ensure_private_dir(dir)?;
     }
     let _ = std::fs::remove_file(&launch.socket);
     let mut child = Command::new(&launch.bin)

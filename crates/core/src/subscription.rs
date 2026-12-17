@@ -1,6 +1,8 @@
 //! Fetching the subscription profile.
 
+use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -13,6 +15,47 @@ use crate::device::Device;
 
 /// Providers serve Clash/mihomo YAML (instead of base64 link lists) to this UA.
 const USER_AGENT: &str = concat!("clash.meta conchy-vpnx/", env!("CARGO_PKG_VERSION"));
+
+/// Whether to send `x-hwid` / `x-device-*` headers when fetching a subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HwidMode {
+    /// Probe without HWID first; only send HWID if the server requires it.
+    #[default]
+    Auto,
+    /// Always send HWID headers.
+    Always,
+    /// Never send HWID headers.
+    Never,
+}
+
+impl HwidMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+impl fmt::Display for HwidMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HwidMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            other => bail!("unknown hwid mode `{other}` (expected auto, always or never)"),
+        }
+    }
+}
 
 /// What the subscription server says about the subscription, from the
 /// headers most panels send (`subscription-userinfo`, `profile-title`, ...).
@@ -43,6 +86,14 @@ impl Meta {
     }
 }
 
+/// Result of downloading and saving a subscription profile.
+#[derive(Debug, Clone)]
+pub struct FetchOutcome {
+    pub meta: Meta,
+    /// `true` if HWID headers were required/sent to obtain real proxies.
+    pub hwid_required: bool,
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -61,33 +112,97 @@ pub fn display_host(url: &str) -> Option<String> {
 }
 
 /// Download `url` (or read a `file://` URL), check it is a mihomo profile and
-/// save it to `dest`.
+/// save it to `dest` with `0600` permissions.
 pub async fn update(url: &str, dest: &Path, device: &Device) -> Result<Meta> {
-    let (text, mut meta) = fetch(url, device).await?;
-    let profile = parse(&text)?;
+    let outcome = update_with_hwid_mode(url, dest, HwidMode::Auto, device).await?;
+    Ok(outcome.meta)
+}
+
+/// Download `url` using `hwid_mode` (`Auto`, `Always`, `Never`), verify it
+/// contains real proxies, and save it to `dest` with `0600` permissions.
+pub async fn update_with_hwid_mode(
+    url: &str,
+    dest: &Path,
+    mode: HwidMode,
+    device: &Device,
+) -> Result<FetchOutcome> {
+    let (text, mut meta, hwid_required) = fetch_with_hwid_mode(url, mode, device).await?;
+    crate::paths::write_atomic_secret(dest, text.as_bytes())
+        .with_context(|| format!("saving {}", dest.display()))?;
+    meta.updated_at = now();
+    Ok(FetchOutcome {
+        meta,
+        hwid_required,
+    })
+}
+
+/// Fetch and validate a subscription according to `mode`.
+/// Returns `(yaml_text, meta, hwid_required)`.
+pub async fn fetch_with_hwid_mode(
+    url: &str,
+    mode: HwidMode,
+    device: &Device,
+) -> Result<(String, Meta, bool)> {
+    match mode {
+        HwidMode::Never => {
+            let (text, meta) = fetch_raw(url, None).await?;
+            validate_profile_text(&text)?;
+            Ok((text, meta, false))
+        }
+        HwidMode::Always => {
+            let (text, meta) = fetch_raw(url, Some(device)).await?;
+            validate_profile_text(&text)?;
+            Ok((text, meta, true))
+        }
+        HwidMode::Auto => {
+            // Probe WITHOUT HWID first to avoid consuming a device slot if unnecessary.
+            if let Ok((text, meta)) = fetch_raw(url, None).await {
+                if validate_profile_text(&text).is_ok() {
+                    return Ok((text, meta, false));
+                }
+            }
+            // Retry WITH HWID headers.
+            let (text, meta) = fetch_raw(url, Some(device)).await?;
+            validate_profile_text(&text)?;
+            Ok((text, meta, true))
+        }
+    }
+}
+
+fn validate_profile_text(text: &str) -> Result<Value> {
+    let profile = parse(text)?;
     if let Some(message) = stub_message(&profile) {
         bail!("the subscription server sent no usable servers: {message}");
     }
-    crate::paths::write_atomic(dest, text.as_bytes())
-        .with_context(|| format!("saving {}", dest.display()))?;
-    meta.updated_at = now();
-    Ok(meta)
+    Ok(profile)
 }
 
-async fn fetch(url: &str, device: &Device) -> Result<(String, Meta)> {
+async fn fetch_raw(url: &str, device: Option<&Device>) -> Result<(String, Meta)> {
     if let Some(path) = url.strip_prefix("file://") {
         let text = tokio::fs::read_to_string(path)
             .await
             .with_context(|| format!("reading {path}"))?;
         return Ok((text, Meta::default()));
     }
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+        .timeout(std::time::Duration::from_secs(30));
+    if reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h == "localhost" || h == "127.0.0.1" || h == "::1")
+        })
+        .unwrap_or(false)
+    {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build()?;
     let mut req = client.get(url);
-    for (name, value) in device.headers() {
-        req = req.header(name, value);
+    if let Some(device) = device {
+        for (name, value) in device.headers() {
+            req = req.header(name, value);
+        }
     }
     // The URL carries the account's token: keep it out of errors and logs.
     let resp = req
@@ -187,7 +302,7 @@ pub fn parse(text: &str) -> Result<Value> {
 
 /// Panels answer with placeholder proxies (`0.0.0.0:1`) whose names carry
 /// the reason: HWID missing, device limit reached, subscription expired, ...
-fn stub_message(profile: &Value) -> Option<String> {
+pub fn stub_message(profile: &Value) -> Option<String> {
     let proxies = profile.get("proxies")?.as_sequence()?;
     if profile.get("proxy-providers").is_some() {
         return None;
@@ -214,6 +329,65 @@ fn stub_message(profile: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_sub_server(require_hwid: bool) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let has_hwid = req.contains("x-hwid:");
+                let body = if require_hwid && !has_hwid {
+                    "proxies:\n  - {name: 'Enable HWID', type: vless, server: 0.0.0.0, port: 1, uuid: x}\n"
+                } else {
+                    "proxies:\n  - {name: 'de-1', type: vless, server: 203.0.113.10, port: 443, uuid: x}\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/sub"), handle)
+    }
+
+    #[tokio::test]
+    async fn hwid_auto_skips_hwid_when_not_needed() {
+        let (url, _srv) = spawn_mock_sub_server(false).await;
+        let dev = Device::detect(Some("test-hwid"));
+        let (_text, _meta, hwid_required) = fetch_with_hwid_mode(&url, HwidMode::Auto, &dev)
+            .await
+            .unwrap();
+        assert!(!hwid_required);
+    }
+
+    #[tokio::test]
+    async fn hwid_auto_retries_with_hwid_when_stub_returned() {
+        let (url, _srv) = spawn_mock_sub_server(true).await;
+        let dev = Device::detect(Some("test-hwid"));
+        let (_text, _meta, hwid_required) = fetch_with_hwid_mode(&url, HwidMode::Auto, &dev)
+            .await
+            .unwrap();
+        assert!(hwid_required);
+    }
+
+    #[tokio::test]
+    async fn hwid_never_fails_when_server_requires_hwid() {
+        let (url, _srv) = spawn_mock_sub_server(true).await;
+        let dev = Device::detect(Some("test-hwid"));
+        assert!(fetch_with_hwid_mode(&url, HwidMode::Never, &dev)
+            .await
+            .is_err());
+    }
 
     #[test]
     fn reads_provider_headers() {

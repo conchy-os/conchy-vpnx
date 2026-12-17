@@ -2,9 +2,14 @@
 //!
 //! ```kdl
 //! mode "auto"          // auto | tun | proxy
+//! routing-mode "rule"  // rule | global | direct
 //! mixed-port 7890
 //! mihomo "/usr/bin/mihomo"
 //! autoconnect true     // bring the VPN up when the daemon starts
+//! auto-fastest true    // inject Fastest (url-test) and Failover (fallback) groups
+//! community-rules false
+//! community-rules-url "https://raw.githubusercontent.com/conchy-os/conchy-vpnx-rules/main/overlay.yaml"
+//! dpi-enabled false
 //! hwid "..."           // device id sent to the subscription server
 //! subscription-update-hours 12   // default: what the server asks for, else 24; 0 = never
 //! overlay "https://raw.githubusercontent.com/me/rules/main/overlay.yaml"  // repeatable
@@ -14,18 +19,30 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use kdl::{KdlDocument, KdlNode};
+use kdl::{KdlDocument, KdlNode, KdlValue};
 
-use crate::Mode;
+use crate::{Mode, RoutingMode};
+
+pub const DEFAULT_COMMUNITY_RULES_URL: &str =
+    "https://raw.githubusercontent.com/conchy-os/conchy-vpnx-rules/main/overlay.yaml";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub mode: Mode,
+    pub routing_mode: RoutingMode,
     pub mixed_port: u16,
     /// Explicit mihomo binary; looked up in `PATH` when unset.
     pub mihomo: Option<PathBuf>,
     /// Bring the VPN up as soon as the daemon starts.
     pub autoconnect: bool,
+    /// Inject `Fastest` (`url-test`) and `Failover` (`fallback`) auto-groups.
+    pub auto_fastest: bool,
+    /// Enable the built-in community rules remote overlay.
+    pub community_rules_enabled: bool,
+    /// URL for the community rules overlay.
+    pub community_rules_url: String,
+    /// Enable zapret2 (`nfqws2`) DPI bypass.
+    pub dpi_enabled: bool,
     /// Device id for the subscription server; derived from machine-id when unset.
     pub hwid: Option<String>,
     /// Auto-update interval; `None` follows the server, 0 turns it off.
@@ -40,9 +57,14 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: Mode::Auto,
+            routing_mode: RoutingMode::Rule,
             mixed_port: 7890,
             mihomo: None,
             autoconnect: false,
+            auto_fastest: true,
+            community_rules_enabled: false,
+            community_rules_url: DEFAULT_COMMUNITY_RULES_URL.to_owned(),
+            dpi_enabled: false,
             hwid: None,
             subscription_update_hours: None,
             overlays: Vec::new(),
@@ -66,6 +88,9 @@ impl Settings {
         if let Some(v) = doc.get_arg("mode").and_then(|v| v.as_string()) {
             s.mode = v.parse()?;
         }
+        if let Some(v) = doc.get_arg("routing-mode").and_then(|v| v.as_string()) {
+            s.routing_mode = v.parse()?;
+        }
         if let Some(v) = doc.get_arg("mixed-port").and_then(|v| v.as_i64()) {
             s.mixed_port = u16::try_from(v).context("mixed-port out of range")?;
         }
@@ -74,6 +99,23 @@ impl Settings {
         }
         if let Some(v) = doc.get_arg("autoconnect").and_then(|v| v.as_bool()) {
             s.autoconnect = v;
+        }
+        if let Some(v) = doc.get_arg("auto-fastest").and_then(|v| v.as_bool()) {
+            s.auto_fastest = v;
+        }
+        if let Some(v) = doc.get_arg("community-rules").and_then(|v| v.as_bool()) {
+            s.community_rules_enabled = v;
+        }
+        if let Some(v) = doc
+            .get_arg("community-rules-url")
+            .and_then(|v| v.as_string())
+        {
+            if !v.trim().is_empty() {
+                s.community_rules_url = v.trim().to_owned();
+            }
+        }
+        if let Some(v) = doc.get_arg("dpi-enabled").and_then(|v| v.as_bool()) {
+            s.dpi_enabled = v;
         }
         if let Some(v) = doc.get_arg("allow-lan").and_then(|v| v.as_bool()) {
             s.allow_lan = v;
@@ -98,24 +140,46 @@ impl Settings {
         Ok(s)
     }
 
-    /// Change `mode` in the file, keeping the rest of it (and its comments) intact.
-    pub fn save_mode(path: &Path, mode: Mode) -> Result<()> {
+    fn save_value(path: &Path, key: &str, value: KdlValue) -> Result<()> {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         let mut doc: KdlDocument = text.parse()?;
-        let value = mode.as_str();
-        match doc.get_mut("mode") {
+        match doc.get_mut(key) {
             Some(node) => {
                 node.entries_mut().clear();
                 node.push(value);
             }
             None => {
-                let mut node = KdlNode::new("mode");
+                let mut node = KdlNode::new(key);
                 node.push(value);
                 doc.nodes_mut().push(node);
             }
         }
-        crate::paths::write_atomic(path, doc.to_string().as_bytes())?;
+        crate::paths::write_atomic_secret(path, doc.to_string().as_bytes())?;
         Ok(())
+    }
+
+    /// Change `mode` in the file, keeping the rest of it (and its comments) intact.
+    pub fn save_mode(path: &Path, mode: Mode) -> Result<()> {
+        Self::save_value(path, "mode", KdlValue::String(mode.as_str().to_owned()))
+    }
+
+    /// Change `routing-mode` in the file, keeping comments intact.
+    pub fn save_routing_mode(path: &Path, mode: RoutingMode) -> Result<()> {
+        Self::save_value(
+            path,
+            "routing-mode",
+            KdlValue::String(mode.as_str().to_owned()),
+        )
+    }
+
+    /// Change a boolean setting in-place, keeping comments intact.
+    pub fn save_bool(path: &Path, key: &str, value: bool) -> Result<()> {
+        Self::save_value(path, key, KdlValue::Bool(value))
+    }
+
+    /// Change a string setting in-place, keeping comments intact.
+    pub fn save_string(path: &Path, key: &str, value: &str) -> Result<()> {
+        Self::save_value(path, key, KdlValue::String(value.to_owned()))
     }
 
     /// Add an `overlay "url"` node, keeping the rest of the file intact.
@@ -129,7 +193,7 @@ impl Settings {
         let mut node = KdlNode::new("overlay");
         node.push(url);
         doc.nodes_mut().push(node);
-        crate::paths::write_atomic(path, doc.to_string().as_bytes())?;
+        crate::paths::write_atomic_secret(path, doc.to_string().as_bytes())?;
         Ok(true)
     }
 
@@ -145,8 +209,22 @@ impl Settings {
         if doc.nodes().len() == before {
             return Ok(false);
         }
-        crate::paths::write_atomic(path, doc.to_string().as_bytes())?;
+        crate::paths::write_atomic_secret(path, doc.to_string().as_bytes())?;
         Ok(true)
+    }
+
+    /// Effective remote overlays list (community rules first when enabled, then user overlays).
+    pub fn effective_overlays(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.community_rules_enabled && !self.community_rules_url.is_empty() {
+            out.push(self.community_rules_url.clone());
+        }
+        for u in &self.overlays {
+            if !out.contains(u) {
+                out.push(u.clone());
+            }
+        }
+        out
     }
 
     /// The mihomo binary to run.
@@ -168,12 +246,20 @@ mod tests {
 
     #[test]
     fn parses_and_defaults() {
-        let s = Settings::parse("mode \"tun\"\nmixed-port 1080\nautoconnect true").unwrap();
+        let s = Settings::parse(
+            "mode \"tun\"\nrouting-mode \"global\"\nmixed-port 1080\nautoconnect true\nauto-fastest false\ncommunity-rules true\ndpi-enabled true",
+        )
+        .unwrap();
         assert_eq!(s.mode, Mode::Tun);
+        assert_eq!(s.routing_mode, RoutingMode::Global);
         assert!(s.autoconnect);
+        assert!(!s.auto_fastest);
+        assert!(s.community_rules_enabled);
+        assert!(s.dpi_enabled);
         assert_eq!(s.mixed_port, 1080);
         assert_eq!(Settings::parse("").unwrap(), Settings::default());
         assert!(Settings::parse("mode \"wat\"").is_err());
+        assert!(Settings::parse("routing-mode \"wat\"").is_err());
     }
 
     #[test]
@@ -199,9 +285,13 @@ mod tests {
         let path = dir.path().join("vpnx.kdl");
         std::fs::write(&path, "// mine\nmixed-port 1080\nmode \"auto\"\n").unwrap();
         Settings::save_mode(&path, Mode::Proxy).unwrap();
+        Settings::save_routing_mode(&path, RoutingMode::Direct).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("// mine"));
         let s = Settings::parse(&text).unwrap();
-        assert_eq!((s.mode, s.mixed_port), (Mode::Proxy, 1080));
+        assert_eq!(
+            (s.mode, s.routing_mode, s.mixed_port),
+            (Mode::Proxy, RoutingMode::Direct, 1080)
+        );
     }
 }
