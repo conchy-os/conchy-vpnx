@@ -229,14 +229,18 @@ impl Settings {
 
     /// The mihomo binary to run.
     pub fn mihomo_bin(&self) -> Result<PathBuf> {
-        if let Some(p) = &self.mihomo {
-            return Ok(p.clone());
-        }
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("mihomo"))
-            .find(|p| p.is_file())
-            .context("mihomo not found in PATH; install it or set `mihomo` in vpnx.kdl")
+        let bin = if let Some(p) = &self.mihomo {
+            p.clone()
+        } else {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("mihomo"))
+                .find(|p| p.is_file())
+                .context("mihomo not found in PATH; install it or set `mihomo` in vpnx.kdl")?
+        };
+        // Void's /usr/sbin points to /usr/bin. The privileged TUN helper
+        // requires a canonical path to the root-owned executable.
+        Ok(std::fs::canonicalize(&bin).unwrap_or(bin))
     }
 }
 
@@ -260,6 +264,23 @@ mod tests {
         assert_eq!(Settings::parse("").unwrap(), Settings::default());
         assert!(Settings::parse("mode \"wat\"").is_err());
         assert!(Settings::parse("routing-mode \"wat\"").is_err());
+    }
+
+    #[test]
+    fn resolves_mihomo_through_symlinked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let bin = bin_dir.join("mihomo");
+        std::fs::write(&bin, "").unwrap();
+        let sbin = dir.path().join("sbin");
+        std::os::unix::fs::symlink(&bin_dir, &sbin).unwrap();
+
+        let settings = Settings {
+            mihomo: Some(sbin.join("mihomo")),
+            ..Settings::default()
+        };
+        assert_eq!(settings.mihomo_bin().unwrap(), bin.canonicalize().unwrap());
     }
 
     #[test]
