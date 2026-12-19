@@ -403,6 +403,9 @@ async fn main() -> Result<()> {
         .init();
 
     let paths = Paths::from_env();
+    // Clear any stale Conchy-managed Docker proxy left behind by a previous
+    // SIGKILL or power loss before serving or starting the VPN.
+    proxy_env::clear_docker(None).await;
     let bus = zbus::Connection::session().await?;
     let engine = Engine::new(paths, bus)?;
     engine.spawn_proc_watcher();
