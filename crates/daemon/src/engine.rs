@@ -2,7 +2,7 @@
 //! manage multi-subscription profiles/pool and zapret2 DPI bypass.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -80,6 +80,8 @@ pub struct Engine {
     running: Option<(Mode, u16)>,
     /// Shared flag so the crash watcher knows when to clear system proxy env.
     proxy_active: Arc<AtomicBool>,
+    /// Active mixed_port synced to Docker proxy config (0 when inactive).
+    docker_proxy_port: Arc<AtomicU16>,
     /// The user's GNOME proxy settings, restored when proxy mode stops or crashes.
     saved_proxy: Arc<Mutex<Option<proxy_env::Saved>>>,
     /// Why `auto` fell back to proxy, shown with the merge warnings.
@@ -136,6 +138,7 @@ impl Engine {
             supervisor: None,
             running: None,
             proxy_active: Arc::new(AtomicBool::new(false)),
+            docker_proxy_port: Arc::new(AtomicU16::new(0)),
             saved_proxy: Arc::new(Mutex::new(None)),
             notice: None,
             profiles,
@@ -182,15 +185,20 @@ impl Engine {
         let status = self.status.clone();
         let bus = self.bus.clone();
         let proxy_active = self.proxy_active.clone();
+        let docker_proxy_port = self.docker_proxy_port.clone();
         let saved_proxy = self.saved_proxy.clone();
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
                 let proc = rx.borrow_and_update().clone();
-                if matches!(proc, ProcState::Failed(_))
-                    && proxy_active.swap(false, Ordering::SeqCst)
-                {
-                    let saved = saved_proxy.lock().await.take();
-                    proxy_env::clear(&bus, saved).await;
+                if matches!(proc, ProcState::Failed(_)) {
+                    if proxy_active.swap(false, Ordering::SeqCst) {
+                        let saved = saved_proxy.lock().await.take();
+                        proxy_env::clear(&bus, saved).await;
+                    }
+                    let docker_port = docker_proxy_port.swap(0, Ordering::SeqCst);
+                    if docker_port != 0 {
+                        proxy_env::clear_docker(Some(docker_port)).await;
+                    }
                 }
                 status.send_if_modified(|s| {
                     let prev = s.clone();
@@ -288,6 +296,9 @@ impl Engine {
             *self.saved_proxy.lock().await = Some(saved);
             self.proxy_active.store(true, Ordering::SeqCst);
         }
+        proxy_env::set_docker(settings.mixed_port).await;
+        self.docker_proxy_port
+            .store(settings.mixed_port, Ordering::SeqCst);
         self.status.send_modify(|s| {
             s.state = State::Up;
             s.mode = settings.mode;
@@ -313,6 +324,10 @@ impl Engine {
         if was_proxy {
             let saved = self.saved_proxy.lock().await.take();
             proxy_env::clear(&self.bus, saved).await;
+        }
+        let docker_port = self.docker_proxy_port.swap(0, Ordering::SeqCst);
+        if docker_port != 0 {
+            proxy_env::clear_docker(Some(docker_port)).await;
         }
     }
 
