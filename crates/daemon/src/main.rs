@@ -403,9 +403,6 @@ async fn main() -> Result<()> {
         .init();
 
     let paths = Paths::from_env();
-    // Clear any stale Conchy-managed Docker proxy left behind by a previous
-    // SIGKILL or power loss before serving or starting the VPN.
-    proxy_env::clear_docker(None).await;
     let bus = zbus::Connection::session().await?;
     let engine = Engine::new(paths, bus)?;
     engine.spawn_proc_watcher();
@@ -426,6 +423,15 @@ async fn main() -> Result<()> {
         .build()
         .await?;
     tracing::info!("conchy-vpnxd running as {}", vpnx_client::BUS_NAME);
+
+    // Clear any stale Conchy-managed Docker proxy left behind by a previous
+    // SIGKILL or power loss only after claiming our well-known D-Bus name (so a
+    // duplicate invocation cannot strip an already-running daemon's proxy), and
+    // while holding the engine lock so no concurrent D-Bus `Up` can interleave.
+    {
+        let _guard = engine.lock().await;
+        proxy_env::clear_docker(None).await;
+    }
 
     // Turn status changes into PropertiesChanged signals.
     let signals = conn.clone();
