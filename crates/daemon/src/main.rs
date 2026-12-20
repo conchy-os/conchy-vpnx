@@ -1,4 +1,5 @@
 mod engine;
+mod portal;
 mod proxy_env;
 
 use std::sync::Arc;
@@ -30,13 +31,22 @@ fn failed(e: anyhow::Error) -> fdo::Error {
 #[interface(name = "org.conchy.Vpnx")]
 impl Vpnx {
     async fn up(&self) -> fdo::Result<()> {
-        self.engine.lock().await.up().await.map_err(failed)
+        let mut e = self.engine.lock().await;
+        e.portal.cancel();
+        e.up().await.map_err(failed)
     }
 
     async fn down(&self) -> fdo::Result<()> {
-        self.engine.lock().await.down().await.map_err(failed)
+        let mut e = self.engine.lock().await;
+        e.portal.cancel();
+        e.down().await.map_err(failed)
     }
 
+    async fn wifi_login(&self) -> fdo::Result<()> {
+        portal::manual(&mut *self.engine.lock().await)
+            .await
+            .map_err(failed)
+    }
     async fn reload(&self) -> fdo::Result<()> {
         self.engine.lock().await.reload().await.map_err(failed)
     }
@@ -506,15 +516,7 @@ async fn main() -> Result<()> {
 
     spawn_sleep_listener(engine.clone());
 
-    if engine.lock().await.autoconnect() {
-        let engine = engine.clone();
-        tokio::spawn(async move {
-            tracing::info!("autoconnect is on, bringing the VPN up");
-            if let Err(e) = engine.lock().await.up().await {
-                tracing::warn!("autoconnect failed: {e:#}");
-            }
-        });
-    }
+    tokio::spawn(portal::monitor(engine.clone()));
 
     {
         let engine = engine.clone();
