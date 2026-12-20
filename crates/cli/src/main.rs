@@ -20,6 +20,8 @@ enum Command {
     Up,
     /// Stop the VPN
     Down,
+    /// Pause VPNX and open the Wi-Fi login page
+    WifiLogin,
     /// Show state, mode, routing, DPI and merge warnings
     Status {
         #[arg(long)]
@@ -186,6 +188,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Up => vpnx.up().await?,
         Command::Down => vpnx.down().await?,
+        Command::WifiLogin => vpnx.wifi_login().await?,
         Command::Status { json } => status(&vpnx, json).await?,
         Command::Mode { mode } => vpnx.set_mode(&mode).await?,
         Command::Routing { mode } => vpnx.set_routing_mode(&mode).await?,

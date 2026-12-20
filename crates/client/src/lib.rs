@@ -17,6 +17,7 @@ pub const OBJECT_PATH: &str = "/org/conchy/Vpnx";
 pub trait Vpnx {
     fn up(&self) -> zbus::Result<()>;
     fn down(&self) -> zbus::Result<()>;
+    fn wifi_login(&self) -> zbus::Result<()>;
     /// Re-merge subscription + overlay and apply it.
     fn reload(&self) -> zbus::Result<()>;
     fn set_mode(&self, mode: &str) -> zbus::Result<()>;

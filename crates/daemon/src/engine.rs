@@ -71,6 +71,7 @@ pub struct Status {
 }
 
 pub struct Engine {
+    pub portal: crate::portal::Session,
     paths: Paths,
     bus: zbus::Connection,
     status: Arc<watch::Sender<Status>>,
@@ -131,6 +132,7 @@ impl Engine {
             dpi_strategy: String::new(),
         };
         let engine = Self {
+            portal: Default::default(),
             paths,
             bus,
             status: Arc::new(watch::channel(status).0),
@@ -243,7 +245,7 @@ impl Engine {
         }
     }
 
-    fn is_running(&self) -> bool {
+    pub fn is_running(&self) -> bool {
         self.supervisor.is_some()
             && matches!(
                 *self.proc.borrow(),
